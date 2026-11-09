@@ -331,13 +331,13 @@ impl Client {
         *cache = Some(token.clone());
         Ok(token)
     }
-    async fn request<B: Serialize + ?Sized>(
+    async fn request<B: Serialize + ?Sized, Q: Serialize + ?Sized>(
         &self,
         method: Method,
         resource: &str,
         id: Option<&str>,
         body: Option<&B>,
-        query: Option<&Value>,
+        query: Option<&Q>,
     ) -> Result<ResponseContext, Error> {
         let mutation = method != Method::GET;
         let mut parts = vec!["v2", "pix", resource];
@@ -360,6 +360,8 @@ impl Client {
         if let Some(body) = body {
             request = request.json(body);
         }
+        // Keep numeric fields typed: serde_json arbitrary_precision numbers use
+        // an internal structure that URL-encoding serializers cannot represent.
         if let Some(query) = query {
             request = request.query(query);
         }
@@ -440,30 +442,30 @@ impl Client {
         charge: &DueChargeRequest,
     ) -> Result<DueCharge, Error> {
         Self::decode(
-            self.request(Method::PUT, "cobv", Some(txid), Some(charge), None)
+            self.request::<_, ()>(Method::PUT, "cobv", Some(txid), Some(charge), None)
                 .await?,
         )
         .await
     }
     /// Fetches one page of due-date charges; never infers an omitted total.
     pub async fn list_due_charges(&self, query: &DueChargeQuery) -> Result<DueChargePage, Error> {
-        let query = serde_json::to_value(query.normalized()?).map_err(|_| Error::Configuration)?;
+        let query = query.normalized()?;
         Self::decode(
-            self.request::<Value>(Method::GET, "cobv", None, None, Some(&query))
+            self.request::<Value, _>(Method::GET, "cobv", None, None, Some(&query))
                 .await?,
         )
         .await
     }
     pub async fn get_due_charge(&self, txid: &str) -> Result<DueCharge, Error> {
         Self::decode(
-            self.request::<Value>(Method::GET, "cobv", Some(txid), None, None)
+            self.request::<Value, ()>(Method::GET, "cobv", Some(txid), None, None)
                 .await?,
         )
         .await
     }
     pub async fn patch_due_charge(&self, txid: &str, patch: &Value) -> Result<DueCharge, Error> {
         Self::decode(
-            self.request(Method::PATCH, "cobv", Some(txid), Some(patch), None)
+            self.request::<_, ()>(Method::PATCH, "cobv", Some(txid), Some(patch), None)
                 .await?,
         )
         .await
@@ -474,7 +476,7 @@ impl Client {
     }
     pub async fn get_pix(&self, e2eid: &str) -> Result<Pix, Error> {
         Self::decode(
-            self.request::<Value>(Method::GET, "pix", Some(e2eid), None, None)
+            self.request::<Value, ()>(Method::GET, "pix", Some(e2eid), None, None)
                 .await?,
         )
         .await
@@ -486,20 +488,14 @@ impl Client {
     pub async fn list_pix(&self, query: &PixQuery) -> Result<PixPage, Error> {
         let query = query.normalized()?;
         Self::decode(
-            self.request::<Value>(
-                Method::GET,
-                "pix",
-                None,
-                None,
-                Some(&serde_json::to_value(query).map_err(|_| Error::Configuration)?),
-            )
-            .await?,
+            self.request::<Value, _>(Method::GET, "pix", None, None, Some(&query))
+                .await?,
         )
         .await
     }
     pub async fn put_webhook(&self, key: &str, url: &str) -> Result<(), Error> {
         let context = self
-            .request(
+            .request::<_, ()>(
                 Method::PUT,
                 "webhook",
                 Some(key),
@@ -512,14 +508,14 @@ impl Client {
     }
     pub async fn get_webhook(&self, key: &str) -> Result<Webhook, Error> {
         Self::decode(
-            self.request::<Value>(Method::GET, "webhook", Some(key), None, None)
+            self.request::<Value, ()>(Method::GET, "webhook", Some(key), None, None)
                 .await?,
         )
         .await
     }
     pub async fn delete_webhook(&self, key: &str) -> Result<(), Error> {
         let context = self
-            .request::<Value>(Method::DELETE, "webhook", Some(key), None, None)
+            .request::<Value, ()>(Method::DELETE, "webhook", Some(key), None, None)
             .await?;
         context.observation.emit(Value::Null);
         Ok(())

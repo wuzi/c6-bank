@@ -4,7 +4,7 @@ Async Rust SDK for C6 Bank Pix. Supports due-date charges (`cobv`), received Pix
 
 ```toml
 [dependencies]
-c6-bank = "0.3.3"
+c6-bank = "0.3.4"
 ```
 
 ```rust,no_run
@@ -217,6 +217,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo test --example homologation
 cargo test --features reqwest/native-tls # verify dependency feature unification
+cargo test --features serde_json/arbitrary_precision # receipt/charge queries alongside precise-JSON consumers
 cargo package
 ```
 
