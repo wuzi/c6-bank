@@ -163,3 +163,53 @@ pub struct Webhook {
     #[serde(flatten)]
     pub extra: ExtraFields,
 }
+
+/// One page of due-date charges. Uses the same UTC query bounds as receipts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DueChargeQuery {
+    pub inicio: String,
+    pub fim: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(rename = "paginacao.paginaAtual")]
+    pub pagina_atual: u32,
+    #[serde(rename = "paginacao.itensPorPagina")]
+    pub itens_por_pagina: u32,
+}
+impl DueChargeQuery {
+    pub(crate) fn normalized(&self) -> Result<Self, crate::Error> {
+        if !(1..=1000).contains(&self.itens_por_pagina) {
+            return Err(crate::Error::Configuration);
+        }
+        let bounds = PixQuery {
+            inicio: self.inicio.clone(),
+            fim: self.fim.clone(),
+            ..Default::default()
+        }
+        .normalized()?;
+        Ok(Self {
+            inicio: bounds.inicio,
+            fim: bounds.fim,
+            ..self.clone()
+        })
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DueChargePage {
+    /// C6 names the required wire collection `cobs` for GET /cobv.
+    #[serde(rename = "cobs")]
+    pub cobvs: Vec<DueCharge>,
+    pub parametros: Option<PixParameters>,
+}
+
+impl Default for DueChargeQuery {
+    fn default() -> Self {
+        Self {
+            inicio: String::new(),
+            fim: String::new(),
+            status: None,
+            pagina_atual: 0,
+            itens_por_pagina: 100,
+        }
+    }
+}

@@ -1,4 +1,4 @@
-use crate::{Error, dto::*};
+use crate::{Error, HttpObservation, dto::*, observation::sanitize};
 use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -34,11 +34,37 @@ struct Inner {
     client_secret: String,
     token: Mutex<Option<Arc<Token>>>,
     operation_timeout: Duration,
+    observer: Option<Arc<dyn Fn(HttpObservation) + Send + Sync>>,
 }
 struct ResponseContext {
     response: reqwest::Response,
     deadline: Instant,
     mutation: bool,
+    observation: ObservationContext,
+}
+
+#[derive(Clone)]
+struct ObservationContext {
+    observer: Option<Arc<dyn Fn(HttpObservation) + Send + Sync>>,
+    method: String,
+    route: String,
+    status: u16,
+}
+impl ObservationContext {
+    fn emit(&self, body: Value) {
+        if let Some(observer) = &self.observer {
+            observer(HttpObservation {
+                method: self.method.clone(),
+                route: self.route.clone(),
+                status: self.status,
+                observed_at_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+                body,
+            });
+        }
+    }
 }
 
 struct Token {
@@ -57,6 +83,7 @@ pub struct ClientBuilder {
     http: Option<reqwest::Client>,
     timeout: Duration,
     operation_timeout: Duration,
+    observer: Option<Arc<dyn Fn(HttpObservation) + Send + Sync>>,
 }
 impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -80,6 +107,7 @@ impl ClientBuilder {
             http: None,
             timeout: Duration::from_secs(30),
             operation_timeout: Duration::from_secs(60),
+            observer: None,
         }
     }
     pub fn environment(mut self, environment: Environment) -> Self {
@@ -128,6 +156,16 @@ impl ClientBuilder {
         self.operation_timeout = timeout;
         self
     }
+    /// Opt-in allowlisted observations of actual HTTP responses. The callback must
+    /// be fast, nonblocking and must not panic. Bodies are lossy privacy projections;
+    /// error/status-only bodies are not collected and appear as null.
+    pub fn http_observer(
+        mut self,
+        observer: impl Fn(HttpObservation) + Send + Sync + 'static,
+    ) -> Self {
+        self.observer = Some(Arc::new(observer));
+        self
+    }
     pub fn build(self) -> Result<Client, Error> {
         validate_timeout(self.operation_timeout)?;
         if self.client_id.is_empty() || self.client_secret.is_empty() {
@@ -161,6 +199,7 @@ impl ClientBuilder {
             client_secret: self.client_secret,
             token: Mutex::new(None),
             operation_timeout: self.operation_timeout,
+            observer: self.observer,
         })))
     }
 }
@@ -214,6 +253,14 @@ impl Client {
     ) -> ClientBuilder {
         ClientBuilder::new(client_id, client_secret)
     }
+    /// Verifies mTLS/OAuth without exposing the token or issuing a Pix operation.
+    pub async fn authenticate(&self) -> Result<(), Error> {
+        let deadline = Instant::now()
+            .checked_add(self.0.operation_timeout)
+            .ok_or(Error::Configuration)?;
+        self.token(deadline).await?;
+        Ok(())
+    }
     async fn token(&self, deadline: Instant) -> Result<Arc<Token>, Error> {
         let unavailable = || Error::Authentication {
             status: None,
@@ -256,10 +303,17 @@ impl Client {
             status: Some(response.status().as_u16()),
             retry_after: retry_after(&response),
         };
+        let observation = ObservationContext {
+            observer: self.0.observer.clone(),
+            method: "POST".into(),
+            route: "/v1/auth/".into(),
+            status: response.status().as_u16(),
+        };
         if !response.status().is_success() {
+            observation.emit(Value::Null);
             return Err(authentication);
         }
-        let response: Response = read_json(response, 65_536, deadline)
+        let response: Response = read_json(response, 65_536, deadline, &observation)
             .await
             .map_err(|_| authentication.clone())?;
         if response.access_token.is_empty() {
@@ -283,7 +337,7 @@ impl Client {
         resource: &str,
         id: Option<&str>,
         body: Option<&B>,
-        query: Option<&PixQuery>,
+        query: Option<&Value>,
     ) -> Result<ResponseContext, Error> {
         let mutation = method != Method::GET;
         let mut parts = vec!["v2", "pix", resource];
@@ -298,7 +352,11 @@ impl Client {
             .checked_add(self.0.operation_timeout)
             .ok_or(Error::Configuration)?;
         let token = self.token(deadline).await?;
-        let mut request = self.0.http.request(method, url).bearer_auth(&token.value);
+        let mut request = self
+            .0
+            .http
+            .request(method.clone(), url)
+            .bearer_auth(&token.value);
         if let Some(body) = body {
             request = request.json(body);
         }
@@ -320,6 +378,15 @@ impl Client {
                 indeterminate: mutation && !e.is_builder(),
             })?;
         let status = response.status();
+        let observation = ObservationContext {
+            observer: self.0.observer.clone(),
+            method: method.to_string(),
+            route: format!(
+                "/v2/pix/{resource}{}",
+                if id.is_some() { "/{id}" } else { "" }
+            ),
+            status: status.as_u16(),
+        };
         if status.as_u16() == 401 {
             // Keep the received 401 even if a concurrent refresh holds the lock
             // until this operation expires. Identity distinguishes a fresh token
@@ -334,6 +401,7 @@ impl Client {
             }
         }
         if !status.is_success() {
+            observation.emit(Value::Null);
             return Err(Error::Http {
                 status: status.as_u16(),
                 retry_after: retry_after(&response),
@@ -341,6 +409,7 @@ impl Client {
             });
         }
         if Instant::now() >= deadline {
+            observation.emit(Value::Null);
             return Err(Error::Transport {
                 indeterminate: mutation,
             });
@@ -349,14 +418,20 @@ impl Client {
             response,
             deadline,
             mutation,
+            observation,
         })
     }
     async fn decode<T: DeserializeOwned>(context: ResponseContext) -> Result<T, Error> {
-        read_json(context.response, 10_485_760, context.deadline)
-            .await
-            .map_err(|_| Error::Decode {
-                indeterminate: context.mutation,
-            })
+        read_json(
+            context.response,
+            10_485_760,
+            context.deadline,
+            &context.observation,
+        )
+        .await
+        .map_err(|_| Error::Decode {
+            indeterminate: context.mutation,
+        })
     }
     /// Creates/replaces the caller's immutable transaction ID; no automatic replay.
     pub async fn put_due_charge(
@@ -366,6 +441,15 @@ impl Client {
     ) -> Result<DueCharge, Error> {
         Self::decode(
             self.request(Method::PUT, "cobv", Some(txid), Some(charge), None)
+                .await?,
+        )
+        .await
+    }
+    /// Fetches one page of due-date charges; never infers an omitted total.
+    pub async fn list_due_charges(&self, query: &DueChargeQuery) -> Result<DueChargePage, Error> {
+        let query = serde_json::to_value(query.normalized()?).map_err(|_| Error::Configuration)?;
+        Self::decode(
+            self.request::<Value>(Method::GET, "cobv", None, None, Some(&query))
                 .await?,
         )
         .await
@@ -402,20 +486,28 @@ impl Client {
     pub async fn list_pix(&self, query: &PixQuery) -> Result<PixPage, Error> {
         let query = query.normalized()?;
         Self::decode(
-            self.request::<Value>(Method::GET, "pix", None, None, Some(&query))
-                .await?,
+            self.request::<Value>(
+                Method::GET,
+                "pix",
+                None,
+                None,
+                Some(&serde_json::to_value(query).map_err(|_| Error::Configuration)?),
+            )
+            .await?,
         )
         .await
     }
     pub async fn put_webhook(&self, key: &str, url: &str) -> Result<(), Error> {
-        self.request(
-            Method::PUT,
-            "webhook",
-            Some(key),
-            Some(&json!({"webhookUrl":url})),
-            None,
-        )
-        .await?;
+        let context = self
+            .request(
+                Method::PUT,
+                "webhook",
+                Some(key),
+                Some(&json!({"webhookUrl":url})),
+                None,
+            )
+            .await?;
+        context.observation.emit(Value::Null);
         Ok(())
     }
     pub async fn get_webhook(&self, key: &str) -> Result<Webhook, Error> {
@@ -426,8 +518,10 @@ impl Client {
         .await
     }
     pub async fn delete_webhook(&self, key: &str) -> Result<(), Error> {
-        self.request::<Value>(Method::DELETE, "webhook", Some(key), None, None)
+        let context = self
+            .request::<Value>(Method::DELETE, "webhook", Some(key), None, None)
             .await?;
+        context.observation.emit(Value::Null);
         Ok(())
     }
 }
@@ -437,8 +531,9 @@ async fn read_json<T: DeserializeOwned>(
     mut response: reqwest::Response,
     limit: usize,
     deadline: Instant,
+    observation: &ObservationContext,
 ) -> Result<T, ()> {
-    timeout_at(deadline, async {
+    let collected = timeout_at(deadline, async {
         if response
             .content_length()
             .is_some_and(|size| size > limit as u64)
@@ -467,14 +562,27 @@ async fn read_json<T: DeserializeOwned>(
         if Instant::now() >= deadline {
             return Err(());
         }
-        let decoded = serde_json::from_slice(&body).map_err(|_| ())?;
-        if Instant::now() >= deadline {
-            return Err(());
-        }
-        Ok(decoded)
+        serde_json::from_slice::<Value>(&body).map_err(|_| ())
     })
     .await
-    .map_err(|_| ())?
+    .map_err(|_| ())
+    .and_then(|result| result);
+    match collected {
+        Ok(value) => {
+            if observation.observer.is_some() {
+                observation.emit(sanitize(&value));
+            }
+            let decoded = serde_json::from_value(value).map_err(|_| ())?;
+            if Instant::now() >= deadline {
+                return Err(());
+            }
+            Ok(decoded)
+        }
+        Err(()) => {
+            observation.emit(Value::Null);
+            Err(())
+        }
+    }
 }
 
 #[cfg(test)]

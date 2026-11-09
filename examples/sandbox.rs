@@ -9,9 +9,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Err("usage: sandbox get-charge TXID | get-pix E2EID | get-webhook KEY | set-webhook KEY URL".into());
     }
     let environment = match env::var("C6_ENV").as_deref() {
-        Ok("production") => Environment::Production,
+        Ok("production") => return Err("sandbox helper rejects production".into()),
         Ok("sandbox") | Err(_) => Environment::Sandbox,
-        _ => return Err("C6_ENV must be sandbox or production".into()),
+        _ => return Err("C6_ENV must be sandbox".into()),
     };
     let client = Client::builder(env::var("C6_CLIENT_ID")?, env::var("C6_CLIENT_SECRET")?)
         .environment(environment)

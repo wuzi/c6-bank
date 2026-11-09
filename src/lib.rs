@@ -8,6 +8,8 @@
 mod client;
 pub mod dto;
 mod error;
+mod observation;
 pub use client::{Client, ClientBuilder, Environment};
 pub use dto::*;
 pub use error::Error;
+pub use observation::HttpObservation;

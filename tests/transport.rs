@@ -70,7 +70,9 @@ async fn handler(State(bank): State<Bank>, req: Request) -> Response {
             .body(Body::from("secret-bank-error private-identity"))
             .unwrap();
     }
-    let result = if uri.starts_with("/v2/pix/pix?") {
+    let result = if uri.starts_with("/v2/pix/cobv?") {
+        bank.pix_page.lock().unwrap().clone().unwrap()
+    } else if uri.starts_with("/v2/pix/pix?") {
         bank.pix_page.lock().unwrap().clone().unwrap_or_else(|| json!({"pix":[],"parametros":{"paginacao":{"paginaAtual":2,"itensPorPagina":50,"quantidadeDePaginas":3,"quantidadeTotalDeItens":101}}}))
     } else if uri.starts_with("/v2/pix/pix/") {
         json!({"endToEndId":"receipt","valor":"12.01","horario":"2026-01-01T00:00:00Z"})
@@ -447,4 +449,137 @@ fn oauth_not_found_is_not_authoritative_resource_absence() {
         }
         .is_not_found()
     );
+}
+
+#[tokio::test]
+async fn due_charge_queries_preserve_filters_and_pagination_without_pii_in_evidence() {
+    let (client, bank) = setup().await;
+    *bank.pix_page.lock().unwrap() = Some(
+        json!({"cobs":[], "parametros":{"paginacao":{"paginaAtual":2,"itensPorPagina":1,"quantidadeDePaginas":3}}}),
+    );
+    let page = client
+        .list_due_charges(&c6_bank::DueChargeQuery {
+            inicio: "2026-11-01T01:02:03.123-03:00".into(),
+            fim: "2026-11-02T04:05:06Z".into(),
+            status: Some("ATIVA".into()),
+            pagina_atual: 2,
+            itens_por_pagina: 1,
+        })
+        .await
+        .unwrap();
+    assert!(page.cobvs.is_empty());
+    assert_eq!(
+        page.parametros
+            .unwrap()
+            .paginacao
+            .unwrap()
+            .quantidade_de_paginas,
+        3
+    );
+    let requests = bank.requests.lock().unwrap();
+    let url =
+        reqwest::Url::parse(&format!("http://localhost{}", requests.last().unwrap().1)).unwrap();
+    let q: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+    assert_eq!(url.path(), "/v2/pix/cobv");
+    assert_eq!(q["inicio"], "2026-11-01T04:02:03Z");
+    assert_eq!(q["status"], "ATIVA");
+    assert_eq!(q["paginacao.paginaAtual"], "2");
+    assert_eq!(q["paginacao.itensPorPagina"], "1");
+}
+
+#[tokio::test]
+async fn http_observations_use_actual_status_and_allowlisted_body_without_secrets() {
+    let bank = Bank::default();
+    let app = Router::new()
+        .fallback(any(handler))
+        .with_state(bank.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let observations = Arc::new(Mutex::new(Vec::new()));
+    let sink = observations.clone();
+    let client = Client::builder("private-id", "private-secret")
+        .http_client(reqwest::Client::new())
+        .base_url(&url)
+        .unwrap()
+        .http_observer(move |event| sink.lock().unwrap().push(event))
+        .build()
+        .unwrap();
+    client.get_due_charge(TXID).await.unwrap();
+    let events = observations.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].status, 200);
+    assert_eq!(events[0].body["expires_in"], 1);
+    assert_eq!(events[1].body["status"], "ATIVA");
+    assert_eq!(events[1].body["valor"]["original"], "12.01");
+    let text = serde_json::to_string(&*events).unwrap();
+    for secret in [
+        "private-id",
+        "private-secret",
+        "secret-token",
+        TXID,
+        "000201",
+    ] {
+        assert!(!text.contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn authenticate_observes_oauth_without_dispatching_a_pix_operation() {
+    let (client, bank) = setup().await;
+    client.authenticate().await.unwrap();
+    client.authenticate().await.unwrap();
+    assert_eq!(bank.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn due_charge_list_decodes_c6_cobs_wire_field_and_never_defaults_a_missing_collection() {
+    let (client, bank) = setup().await;
+    *bank.pix_page.lock().unwrap() = Some(
+        json!({"parametros":{"inicio":"2026-11-09T13:49:04.000Z","fim":"2026-11-09T14:49:04.000Z","paginacao":{"paginaAtual":0,"itensPorPagina":1,"quantidadeDePaginas":1,"quantidadeTotalDeItens":0}},"cobs":[]}),
+    );
+    let query = c6_bank::DueChargeQuery {
+        inicio: "2026-11-09T13:49:04Z".into(),
+        fim: "2026-11-09T14:49:04Z".into(),
+        itens_por_pagina: 1,
+        ..Default::default()
+    };
+    let page = client
+        .list_due_charges(&query)
+        .await
+        .expect("C6 documents and returns cobs, including an empty array");
+    assert!(page.cobvs.is_empty());
+    assert_eq!(
+        page.parametros
+            .unwrap()
+            .paginacao
+            .unwrap()
+            .quantidade_total_de_itens,
+        Some(0)
+    );
+    *bank.pix_page.lock().unwrap() = Some(
+        json!({"cobs":[{"txid":TXID,"status":"ATIVA","valor":{"original":"1.00"}}],"parametros":{"paginacao":{"paginaAtual":0,"itensPorPagina":1,"quantidadeDePaginas":1,"quantidadeTotalDeItens":1}}}),
+    );
+    let populated = client.list_due_charges(&query).await.unwrap();
+    assert_eq!(populated.cobvs[0].txid, TXID);
+    assert_eq!(
+        serde_json::to_value(&populated).unwrap()["cobs"][0]["valor"]["original"],
+        "1.00"
+    );
+    for invalid in [
+        json!({"parametros":{"paginacao":{"paginaAtual":0,"itensPorPagina":1,"quantidadeDePaginas":1,"quantidadeTotalDeItens":0}}}),
+        json!({"cobs":null}),
+        json!({"cobs":[{"status":"ATIVA"}]}),
+    ] {
+        *bank.pix_page.lock().unwrap() = Some(invalid);
+        assert!(
+            matches!(
+                client.list_due_charges(&query).await,
+                Err(c6_bank::Error::Decode {
+                    indeterminate: false
+                })
+            ),
+            "a missing/malformed collection or authoritative charge identity cannot become empty success"
+        );
+    }
 }
