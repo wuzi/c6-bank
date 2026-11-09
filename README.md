@@ -4,7 +4,7 @@ Async Rust SDK for C6 Bank Pix. Supports due-date charges (`cobv`), received Pix
 
 ```toml
 [dependencies]
-c6-bank = "0.3.2"
+c6-bank = "0.3.3"
 ```
 
 ```rust,no_run
